@@ -1,0 +1,346 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Portfolio backend. Contact form (HTTP API -> Lambda -> SES) and the ask-my-portfolio chat (HTTP API -> Lambda -> Amazon Ergo on Bedrock).
+
+Parameters:
+  ChatMode:
+    Type: String
+    AllowedValues: [off, mock, live]
+    Default: mock
+    Description: off switches the chat off; mock builds the Bedrock request but never calls the model (free); live calls Ergo
+  BedrockMonthlyBudget:
+    Type: Number
+    Default: 5
+    Description: Email an alert when this month's Bedrock spend passes half of this (USD), or is forecast to pass all of it
+  ChatModel:
+    Type: String
+    Default: us.amazon.ergo-1.0
+  ChatDayCap:
+    Type: Number
+    Default: 60
+    Description: Most questions the whole site can ask per UTC day
+  ChatVisitorCap:
+    Type: Number
+    Default: 20
+    Description: Most questions one visitor (by hashed IP) can ask per UTC day
+  IpSalt:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: Random string mixed into IP hashes so the table never holds raw IPs
+  NotifyEmail:
+    Type: String
+    Description: Address that receives the messages (also the SES sender, so it must be verified)
+  AllowedOrigins:
+    Type: CommaDelimitedList
+    Default: "https://him-sharma.vercel.app,http://localhost:8765"
+
+Resources:
+  SenderIdentity:
+    Type: AWS::SES::EmailIdentity
+    Properties:
+      EmailIdentity: !Ref NotifyEmail
+
+  ContactRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: send-only-from-my-address
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ses:SendEmail
+                Resource: !Sub arn:aws:ses:${AWS::Region}:${AWS::AccountId}:identity/*
+                Condition:
+                  StringEquals: { "ses:FromAddress": !Ref NotifyEmail }
+
+  ContactLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/portfolio-contact
+      RetentionInDays: 14
+
+  ContactFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: ContactLogs
+    Properties:
+      FunctionName: portfolio-contact
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt ContactRole.Arn
+      Timeout: 10
+      MemorySize: 128
+      Environment:
+        Variables:
+          TO_EMAIL: !Ref NotifyEmail
+          ALLOWED_ORIGINS: !Join [",", !Ref AllowedOrigins]
+      Code:
+        ZipFile: |
+          import base64, json, os, re
+          import boto3
+
+          ses = boto3.client("ses")
+          TO = os.environ["TO_EMAIL"]
+          ORIGINS = os.environ["ALLOWED_ORIGINS"].split(",")
+          EMAIL = re.compile(r"^[^@\s<>,;]+@[^@\s<>,;]+\.[A-Za-z]{2,}$")
+
+          def reply(code, **body):
+              return {"statusCode": code, "headers": {"Content-Type": "application/json"}, "body": json.dumps(body)}
+
+          def clean(value, limit):
+              text = value if isinstance(value, str) else ""
+              return "".join(c for c in text if c in "\n\t" or ord(c) >= 32).strip()[:limit]
+
+          def handler(event, context):
+              origin = (event.get("headers") or {}).get("origin", "")
+              if origin not in ORIGINS:
+                  return reply(403, ok=False)
+              try:
+                  raw = event.get("body") or "{}"
+                  if event.get("isBase64Encoded"):
+                      raw = base64.b64decode(raw).decode("utf-8")
+                  data = json.loads(raw)
+                  assert isinstance(data, dict)
+              except Exception:
+                  return reply(400, ok=False, error="Bad request")
+              if data.get("_gotcha"):
+                  return reply(200, ok=True)  # only bots fill the hidden field: pretend it worked
+              name = clean(data.get("name"), 80)
+              email = clean(data.get("email"), 120)
+              message = clean(data.get("message"), 3000)
+              if not name or not EMAIL.match(email) or len(message) < 10:
+                  return reply(400, ok=False, error="Please check the fields")
+              body = f"From: {name} <{email}>\nSent via: {origin}\n\n{message}\n\nHit reply to answer {name} directly."
+              try:
+                  ses.send_email(
+                      Source=f"Portfolio contact form <{TO}>",
+                      Destination={"ToAddresses": [TO]},
+                      ReplyToAddresses=[email],
+                      Message={
+                          "Subject": {"Data": "New message from your portfolio", "Charset": "UTF-8"},
+                          "Body": {"Text": {"Data": body, "Charset": "UTF-8"}},
+                      },
+                  )
+              except Exception as err:
+                  print("send failed:", type(err).__name__, getattr(err, "response", {}).get("Error", {}).get("Code"))
+                  return reply(502, ok=False, error="Could not send")
+              return reply(200, ok=True)
+
+  ContactApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: portfolio-contact
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins: !Ref AllowedOrigins
+        AllowMethods: [POST]
+        AllowHeaders: [content-type]
+        MaxAge: 86400
+
+  ContactIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref ContactApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt ContactFunction.Arn
+      PayloadFormatVersion: "2.0"
+
+  ContactRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref ContactApi
+      RouteKey: POST /contact
+      Target: !Sub integrations/${ContactIntegration}
+
+  ContactStage:
+    Type: AWS::ApiGatewayV2::Stage
+    DependsOn: ChatRoute
+    Properties:
+      ApiId: !Ref ContactApi
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 5
+        ThrottlingRateLimit: 1
+      RouteSettings:
+        "POST /chat":
+          ThrottlingBurstLimit: 2
+          ThrottlingRateLimit: 0.5
+
+  # ---------------- ask-my-portfolio chat ----------------
+  ChatTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: portfolio-chat-usage
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: pk, AttributeType: S }]
+      KeySchema: [{ AttributeName: pk, KeyType: HASH }]
+      TimeToLiveSpecification: { AttributeName: expires_at, Enabled: true }
+
+  ChatRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: ergo-and-usage-counter
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource:
+                  # the US inference profile routes to any of these regions, so all of them are needed
+                  - !Sub arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${ChatModel}
+                  - arn:aws:bedrock:*::foundation-model/amazon.ergo-1.0
+              - Effect: Allow
+                Action: bedrock:ApplyGuardrail
+                Resource: !GetAtt ChatGuardrail.GuardrailArn
+              - Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource: !GetAtt ChatTable.Arn
+
+  ChatGuardrail:
+    Type: AWS::Bedrock::Guardrail
+    Properties:
+      Name: portfolio-chat
+      Description: Keeps the portfolio chat polite, on topic and grounded in facts.md
+      BlockedInputMessaging: "I can only help with questions about Him Sharma's work. Try asking about a project, skills or internships."
+      BlockedOutputsMessaging: "I'm not sure about that one, so I'd rather not guess. Email himsharmaagra@gmail.com and Him will answer directly."
+      ContentPolicyConfig:
+        FiltersConfig:
+          - { Type: HATE, InputStrength: HIGH, OutputStrength: HIGH }
+          - { Type: INSULTS, InputStrength: HIGH, OutputStrength: HIGH }
+          - { Type: SEXUAL, InputStrength: HIGH, OutputStrength: HIGH }
+          - { Type: VIOLENCE, InputStrength: HIGH, OutputStrength: HIGH }
+          - { Type: MISCONDUCT, InputStrength: HIGH, OutputStrength: HIGH }
+          - { Type: PROMPT_ATTACK, InputStrength: HIGH, OutputStrength: NONE }
+      TopicPolicyConfig:
+        TopicsConfig:
+          - Name: Private life
+            Type: DENY
+            Definition: Questions about Him Sharma's private life such as family, relationships, health, religion, politics, home address, phone number, money or salary.
+            Examples:
+              - What is Him's phone number?
+              - Where exactly does Him live?
+              - Is Him in a relationship?
+              - How much money does Him's family make?
+      WordPolicyConfig:
+        ManagedWordListsConfig:
+          - Type: PROFANITY
+      SensitiveInformationPolicyConfig:
+        PiiEntitiesConfig:
+          - { Type: PHONE, Action: ANONYMIZE }
+          - { Type: CREDIT_DEBIT_CARD_NUMBER, Action: BLOCK }
+          - { Type: AWS_ACCESS_KEY, Action: BLOCK }
+          - { Type: AWS_SECRET_KEY, Action: BLOCK }
+          - { Type: PASSWORD, Action: BLOCK }
+      ContextualGroundingPolicyConfig:
+        FiltersConfig:
+          - { Type: GROUNDING, Threshold: 0.5 }
+          - { Type: RELEVANCE, Threshold: 0.5 }
+
+  ChatGuardrailVersion:
+    Type: AWS::Bedrock::GuardrailVersion
+    Properties:
+      GuardrailIdentifier: !GetAtt ChatGuardrail.GuardrailId
+      Description: v1, the first published rules for the portfolio chat
+
+  BedrockBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: portfolio-bedrock-monthly
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: { Amount: !Ref BedrockMonthlyBudget, Unit: USD }
+        CostFilters:
+          Service: [Amazon Bedrock]
+      NotificationsWithSubscribers:
+        - Notification: { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 50, ThresholdType: PERCENTAGE }
+          Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref NotifyEmail }]
+        - Notification: { NotificationType: FORECASTED, ComparisonOperator: GREATER_THAN, Threshold: 100, ThresholdType: PERCENTAGE }
+          Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref NotifyEmail }]
+
+  ChatLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/portfolio-chat
+      RetentionInDays: 14
+
+  ChatFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: ChatLogs
+    Properties:
+      FunctionName: portfolio-chat
+      Runtime: python3.12
+      Handler: app.handler
+      Role: !GetAtt ChatRole.Arn
+      Timeout: 25
+      MemorySize: 256
+      Code: chat
+      Environment:
+        Variables:
+          MODEL_ID: !Ref ChatModel
+          CHAT_MODE: !Ref ChatMode
+          ALLOWED_ORIGINS: !Join [",", !Ref AllowedOrigins]
+          TABLE: !Ref ChatTable
+          DAY_CAP: !Ref ChatDayCap
+          IP_CAP: !Ref ChatVisitorCap
+          IP_SALT: !Ref IpSalt
+          GUARDRAIL_ID: !GetAtt ChatGuardrail.GuardrailId
+          GUARDRAIL_VERSION: !GetAtt ChatGuardrailVersion.Version
+
+  ChatIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref ContactApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt ChatFunction.Arn
+      PayloadFormatVersion: "2.0"
+      TimeoutInMillis: 28000
+
+  ChatRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref ContactApi
+      RouteKey: POST /chat
+      Target: !Sub integrations/${ChatIntegration}
+
+  ChatInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ChatFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ContactApi}/*/*/chat
+
+  ApiInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ContactFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ContactApi}/*/*/contact
+
+Outputs:
+  ContactUrl:
+    Description: Paste into FORM_ENDPOINT in index.html
+    Value: !Sub https://${ContactApi}.execute-api.${AWS::Region}.amazonaws.com/contact
+  ChatUrl:
+    Description: Used by assets/chat.js
+    Value: !Sub https://${ContactApi}.execute-api.${AWS::Region}.amazonaws.com/chat
