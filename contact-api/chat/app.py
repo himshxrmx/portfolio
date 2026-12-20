@@ -170,7 +170,7 @@ def handler(event, context):
         "modelId": MODEL,
         "system": [{"text": SYSTEM}],
         "messages": messages,
-        "inferenceConfig": {"maxTokens": MAX_TOKENS, "temperature": 0.3},
+        "inferenceConfig": {"maxTokens": MAX_TOKENS},  # Ergo rejects the temperature field
     }
     if GUARDRAIL_ID:
         request["guardrailConfig"] = {"guardrailIdentifier": GUARDRAIL_ID, "guardrailVersion": GUARDRAIL_VERSION, "trace": "disabled"}
@@ -185,7 +185,8 @@ def handler(event, context):
         try:
             out = brt.converse(**request)
         except Exception as err:
-            print("bedrock failed:", type(err).__name__, getattr(err, "response", {}).get("Error", {}).get("Code"))
+            error = getattr(err, "response", {}).get("Error", {})
+            print("bedrock failed:", type(err).__name__, error.get("Code"), (error.get("Message") or "")[:300])
             return reply(502, ok=False, error="The AI isn't answering right now")
         usage = out.get("usage") or {}
         blocked = out.get("stopReason") == "guardrail_intervened"
