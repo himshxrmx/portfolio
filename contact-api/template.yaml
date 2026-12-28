@@ -32,7 +32,7 @@ Parameters:
     Description: Address that receives the messages (also the SES sender, so it must be verified)
   AllowedOrigins:
     Type: CommaDelimitedList
-    Default: "https://him-sharma.vercel.app,https://him-sharma.is-a.dev,http://localhost:8765"
+    Default: "https://himsharma.dev,https://him-sharma.vercel.app,http://localhost:8765"
 
 Resources:
   SenderIdentity:

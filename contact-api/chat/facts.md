@@ -24,4 +24,4 @@ SKILLS
 Languages: Python, JavaScript, C++, C. Frontend: React, Next.js, Tailwind. Backend and cloud: FastAPI, Node.js, AWS Lambda, DynamoDB. AI and ML: LangGraph, YOLO, PyTorch, scikit-learn, Streamlit, Claude Code.
 
 THIS SITE
-him-sharma.vercel.app. A single HTML page with a Japanese ink-painting look and a samurai you can make draw his sword. Extras: a quick menu (Ctrl+K), a hidden mini-game called Lantern Cut (press G), a contact form running on AWS Lambda and SES, and this chat, which runs on Amazon Ergo through Amazon Bedrock and a Lambda function.
+himsharma.dev (also reachable at him-sharma.vercel.app). A single HTML page with a Japanese ink-painting look and a samurai you can make draw his sword. Extras: a quick menu (Ctrl+K), a hidden mini-game called Lantern Cut (press G), a contact form running on AWS Lambda and SES, and this chat, which runs on Amazon Ergo through Amazon Bedrock and a Lambda function.
